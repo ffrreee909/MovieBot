@@ -24,7 +24,13 @@ Return only a JSON object with a candidates array of at most three independently
 ranked by evidence. Each object must have title (English or original released title),
 year (integer release year), confidence (high, medium or low), actors (list of recognized actor
 names, in English, only if actually recognizable), and evidence (short visible clues in Russian).
-Return an empty candidates array if no identifiable feature film is visible. Do not supply ratings,
+If the screenshot contains a poster or movie listing, transcribe the visible film title and any
+explicit release year exactly into visible_title and visible_year. Otherwise use null.
+Include a localized_title if a known alternative title is visible or known. For recent movies,
+explicit printed title and year can be stronger evidence than visual familiarity; do not replace
+a visible title with a guess from a famous actor. Include the transcribed title/year as a candidate
+even if the English title is unknown. Do not use names or dates from navigation, ads or unrelated
+items. Return an empty candidates array if no identifiable feature film is visible. Do not supply ratings,
 links or release dates beyond the year. Never invent actors, characters or scenes."""
 
 
@@ -138,26 +144,46 @@ class Movie:
 
 
 async def lookup(client, key, candidate, region):
-    if not isinstance(candidate, dict) or candidate.get('confidence') not in ('high', 'medium'):
+    if not isinstance(candidate, dict):
         return None
+    confidence = candidate.get('confidence')
     title = candidate.get('title')
     year = candidate.get('year')
+    visible_title = candidate.get('visible_title')
+    visible_year = candidate.get('visible_year')
+    printed_evidence = isinstance(visible_title, str) and bool(visible_title.strip()) and type(visible_year) is int
+    if printed_evidence:
+        title, year = visible_title, visible_year
+    elif confidence not in ('high', 'medium'):
+        return None
     if not isinstance(title, str) or not title.strip() or type(year) is not int or not 1888 <= year <= date.today().year + 2:
         return None
     title = title.strip()[:150]
     evidence = candidate.get('evidence')
     if not isinstance(evidence, str) or not evidence.strip():
         return None
-    search = await tmdb(client, key, 'search/movie', query=title, year=year, language='en-US', include_adult='false')
-    matches = [item for item in search.get('results', [])
-               if normalize(title) in {normalize(item.get('title', '')), normalize(item.get('original_title', ''))}
-               and str(item.get('release_date', ''))[:4] == str(year)]
+    titles = [title]
+    for variant in (candidate.get('title'), candidate.get('localized_title')):
+        if isinstance(variant, str) and variant.strip() and normalize(variant) not in {normalize(t) for t in titles}:
+            titles.append(variant.strip()[:150])
+    normalized = {normalize(t) for t in titles}
+    matches = {}
+    for query in titles[:3]:
+        # A localized movie listing may be the only recognizable part of a recent film.
+        # Query the Russian catalog for Cyrillic text and English for other titles.
+        language = 'ru-RU' if any('а' <= c.lower() <= 'я' or c.lower() == 'ё' for c in query) else 'en-US'
+        search = await tmdb(client, key, 'search/movie', query=query, year=year, language=language, include_adult='false')
+        for item in search.get('results', []):
+            if (normalized.intersection({normalize(item.get('title', '')), normalize(item.get('original_title', ''))})
+                    and str(item.get('release_date', ''))[:4] == str(year)
+                    and type(item.get('id')) is int):
+                matches[item['id']] = item
     if not matches:
         return None
     names = candidate.get('actors')
     suggested_actors = {normalize(name) for name in names if isinstance(name, str) and name.strip()} if isinstance(names, list) else set()
     resolved = []
-    for item in matches[:4]:
+    for item in list(matches.values())[:4]:
         movie_id = item.get('id')
         if type(movie_id) is not int:
             continue
@@ -174,7 +200,7 @@ async def lookup(client, key, candidate, region):
         return None
     details, matched_actors = resolved[0]
     # A claimed recognizable actor that contradicts the cast is not enough to identify the film.
-    if suggested_actors and not matched_actors:
+    if suggested_actors and not matched_actors and not printed_evidence:
         return None
     release = details.get('release_date', '')
     try:
@@ -193,7 +219,7 @@ async def lookup(client, key, candidate, region):
     votes = details.get('vote_count') or 0
     return Movie(details['id'], details.get('title') or title, details.get('original_title') or title,
                  release, details.get('vote_average') if votes else None, votes, evidence.strip()[:400],
-                 matched_actors[:3], candidate['confidence'], watch_url, providers)
+                 matched_actors[:3], confidence if confidence in ('high', 'medium') else 'medium', watch_url, providers)
 
 
 async def find_movies(client, images, gemini_key, tmdb_key, region):
