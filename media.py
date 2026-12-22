@@ -134,7 +134,32 @@ async def probe_duration(source):
     return None
 
 
+async def seek_video_frames(source, folder, duration):
+    """Seek into a long clip rather than decoding every preceding frame."""
+    count = min(18, max(10, math.ceil(duration / 6)))
+    span = max(0.0, duration - 1)
+    positions = [0.25 + span * index / (count - 1) for index in range(count)]
+    deadline = asyncio.get_running_loop().time() + 100
+    selected = []
+    for index, second in enumerate(positions):
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            break
+        try:
+            picture = await asyncio.wait_for(
+                extract_frame(source, Path(folder) / f'seek-{index:03d}.jpg', second),
+                timeout=min(9, remaining),
+            )
+        except TimeoutError:
+            continue
+        if picture:
+            selected.append(picture)
+    return selected
+
+
 async def sample_video(source, folder, duration):
+    if duration and duration > 30:
+        return await seek_video_frames(source, folder, duration)
     count = min(48, max(6, math.ceil(duration * 1.5))) if duration else 12
     fps = count / duration if duration else 1
     process = await asyncio.create_subprocess_exec(
@@ -146,11 +171,20 @@ async def sample_video(source, folder, duration):
     )
     try:
         await asyncio.wait_for(process.wait(), timeout=45)
+    except TimeoutError:
+        # Keep already extracted frames even if the remaining video was too slow.
+        pass
     finally:
         if process.returncode is None:
             process.kill()
             await process.wait()
-    return [jpeg(path.read_bytes()) for path in sorted(Path(folder).glob('sample-*.jpg'))]
+    pictures = []
+    for path in sorted(Path(folder).glob('sample-*.jpg')):
+        try:
+            pictures.append(jpeg(path.read_bytes()))
+        except OSError:
+            continue
+    return pictures
 
 
 def visual_signature(data):
@@ -197,7 +231,10 @@ async def frames(message):
         if hasattr(duration, 'total_seconds'):
             duration = duration.total_seconds()
         # Telegram reports a whole number of seconds; the file metadata is more precise.
-        actual_duration = await probe_duration(source)
+        try:
+            actual_duration = await probe_duration(source)
+        except TimeoutError:
+            actual_duration = None
         duration = actual_duration or duration
         if duration and duration > MAX_VIDEO_SECONDS:
             raise ValueError('Видео длиннее трёх минут. Пришли короткий отрывок.')
