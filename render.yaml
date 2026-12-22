@@ -1,0 +1,20 @@
+services:
+  - type: web
+    name: moviebot
+    runtime: docker
+    plan: free
+    envVars:
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_WEBHOOK_SECRET
+        generateValue: true
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: TMDB_API_TOKEN
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-3.8-flash
+      - key: WATCH_REGION
+        value: RU
+      - key: GEMINI_REQUESTS_PER_DAY
+        value: "20"
