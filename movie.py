@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import json
 import os
@@ -40,20 +41,32 @@ def image_part(data):
 
 
 async def identify(client, images, key):
-    if not budget.reserve():
-        raise SearchLimitReached('Дневной лимит распознавания исчерпан. Попробуй позже.')
-    response = await client.post(
-        GEMINI_URL,
-        headers={'x-goog-api-key': key, 'Api-Revision': '2026-05-20'},
-        json={
-            'model': os.environ.get('GEMINI_MODEL', 'gemini-3.8-flash'),
-            'input': [{'type': 'text', 'text': PROMPT}, *map(image_part, images)],
-            'store': False,
-            'generation_config': {'max_output_tokens': 2000, 'thinking_level': 'low'},
-        },
-        timeout=55,
-    )
-    response.raise_for_status()
+    primary_model = os.environ.get('GEMINI_MODEL', 'gemini-3.8-flash')
+    fallback_model = os.environ.get('GEMINI_FALLBACK_MODEL', 'gemini-3.5-flash-lite')
+    models = list(dict.fromkeys([primary_model, fallback_model]))
+    content = [{'type': 'text', 'text': PROMPT}, *map(image_part, images)]
+    for attempt, model in enumerate(models):
+        if not budget.reserve():
+            raise SearchLimitReached('Дневной лимит распознавания исчерпан. Попробуй позже.')
+        try:
+            response = await client.post(
+                GEMINI_URL,
+                headers={'x-goog-api-key': key, 'Api-Revision': '2026-05-20'},
+                json={
+                    'model': model,
+                    'input': content,
+                    'store': False,
+                    'generation_config': {'max_output_tokens': 2000, 'thinking_level': 'low'},
+                },
+                timeout=55,
+            )
+            response.raise_for_status()
+            break
+        except (httpx.HTTPStatusError, httpx.TransportError) as error:
+            retryable = not isinstance(error, httpx.HTTPStatusError) or error.response.status_code in (404, 500, 502, 503, 504)
+            if not retryable or attempt == len(models) - 1:
+                raise
+            await asyncio.sleep(1)
     parts = [part.get('text', '') for step in response.json().get('steps', [])
              if step.get('type') == 'model_output' for part in step.get('content', [])
              if part.get('type') == 'text']
@@ -75,9 +88,16 @@ async def tmdb(client, key, path, **params):
         params['api_key'] = key
     else:
         headers['Authorization'] = 'Bearer ' + key.removeprefix('Bearer ').strip()
-    response = await client.get(TMDB_URL + path, params=params, headers=headers)
-    response.raise_for_status()
-    return response.json()
+    for attempt in range(2):
+        try:
+            response = await client.get(TMDB_URL + path, params=params, headers=headers)
+            response.raise_for_status()
+            return response.json()
+        except (httpx.HTTPStatusError, httpx.TransportError) as error:
+            retryable = not isinstance(error, httpx.HTTPStatusError) or error.response.status_code in (500, 502, 503, 504)
+            if not retryable or attempt == 1:
+                raise
+            await asyncio.sleep(1)
 
 
 @dataclass
