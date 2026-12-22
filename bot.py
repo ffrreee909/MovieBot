@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import logging
 import os
@@ -6,11 +7,11 @@ from pathlib import Path
 
 import httpx
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions
-from telegram.error import TelegramError
+from telegram.error import NetworkError, TelegramError
 from telegram.ext import Application, CommandHandler, MessageHandler, filters
 
 from movie import SearchLimitReached, find_movies
-from media import frames
+from media import frames, media_type
 from rate_limit import RateLimit
 
 
@@ -25,12 +26,24 @@ CREDITS = ('This product uses the TMDB API but is not endorsed or certified by T
 requests = RateLimit(per_user=3, total=20)
 active = set()
 MAX_ACTIVE = 2
+PHOTO_DEADLINE = 110
+VIDEO_DEADLINE = 220
 DEFAULT_REGION = os.environ.get('WATCH_REGION', 'RU').upper()
 
 
+async def reply(message, text, **kwargs):
+    try:
+        return await message.reply_text(text, **kwargs)
+    except NetworkError:
+        LOG.warning('Telegram reply failed temporarily; retrying')
+        await asyncio.sleep(1)
+        return await message.reply_text(text, **kwargs)
+
+
 async def start(update, context):
+    LOG.info('Telegram start/help received')
     region = context.user_data.get('region', DEFAULT_REGION)
-    await update.effective_message.reply_text(
+    await reply(update.effective_message,
         HELP + f'\nРегион просмотра: {region}. Изменить: /region US, /region DE и т. д.')
 
 
@@ -50,26 +63,26 @@ async def region_command(update, context):
 
 
 async def recognize(message, region=DEFAULT_REGION):
-    await message.reply_text('🔎 Ищу фильм или сериал…')
     try:
+        await reply(message, '🔎 Ищу фильм или сериал…')
         images = await frames(message)
         async with httpx.AsyncClient(timeout=30, follow_redirects=False) as client:
             movies = await find_movies(client, images, os.environ['GEMINI_API_KEY'].strip(),
                                        os.environ['TMDB_API_TOKEN'].strip(), region)
         if not movies:
-            await message.reply_text('Фильм или сериал пока не удалось уверенно определить. '
+            await reply(message, 'Фильм или сериал пока не удалось уверенно определить. '
                                      'Пришли более чёткий кадр или фрагмент с другой сценой.')
             return
         if len(movies) > 1:
-            await message.reply_text('Нашлось несколько возможных вариантов. Сравни результаты.')
+            await reply(message, 'Нашлось несколько возможных вариантов. Сравни результаты.')
         for movie in movies:
             buttons = [InlineKeyboardButton('TMDB', url=f'https://www.themoviedb.org/{movie.media_type}/{movie.id}')]
             if movie.watch_url:
                 buttons.append(InlineKeyboardButton('Где смотреть', url=movie.watch_url))
-            await message.reply_text(movie.message(region), reply_markup=InlineKeyboardMarkup([buttons]),
+            await reply(message, movie.message(region), reply_markup=InlineKeyboardMarkup([buttons]),
                                      link_preview_options=LinkPreviewOptions(is_disabled=True))
     except SearchLimitReached as error:
-        await message.reply_text(str(error))
+        await reply(message, str(error))
     except httpx.HTTPStatusError as error:
         status = error.response.status_code
         provider = {
@@ -78,20 +91,20 @@ async def recognize(message, region=DEFAULT_REGION):
         }.get(error.request.url.host, 'Поисковый сервис')
         LOG.warning('%s request failed (HTTP %s)', provider, status)
         if status == 429:
-            await message.reply_text(f'{provider}: временно исчерпан лимит запросов. Попробуй позже.')
+            await reply(message, f'{provider}: временно исчерпан лимит запросов. Попробуй позже.')
         elif status in (401, 403):
-            await message.reply_text(f'{provider}: доступ к API отклонён. Проверь ключ и доступ API.')
+            await reply(message, f'{provider}: доступ к API отклонён. Проверь ключ и доступ API.')
         elif status == 404:
-            await message.reply_text(f'{provider}: API или выбранная модель не найдены.')
+            await reply(message, f'{provider}: API или выбранная модель не найдены.')
         elif status == 400:
-            await message.reply_text(f'{provider}: отклонён запрос к API. Проверь настройки.')
+            await reply(message, f'{provider}: отклонён запрос к API. Проверь настройки.')
         else:
-            await message.reply_text(f'{provider}: сервис временно недоступен. Попробуй позже.')
+            await reply(message, f'{provider}: сервис временно недоступен. Попробуй позже.')
     except ValueError as error:
-        await message.reply_text(str(error) if type(error) is ValueError else 'Не удалось обработать файл.')
+        await reply(message, str(error) if type(error) is ValueError else 'Не удалось обработать файл.')
     except (httpx.HTTPError, OSError, TimeoutError, TelegramError) as error:
         LOG.warning('Recognition failed (%s)', type(error).__name__)
-        await message.reply_text('Не удалось завершить поиск. Попробуй другое фото или короткий MP4.')
+        await reply(message, 'Не удалось завершить поиск. Попробуй другое фото или короткий MP4.')
 
 async def handle(update, context):
     message = update.effective_message
@@ -99,20 +112,30 @@ async def handle(update, context):
     if not user or user.is_bot:
         return
     if not requests.allow(user.id):
-        await message.reply_text('Слишком много запросов. Подожди немного.')
+        await reply(message, 'Слишком много запросов. Подожди немного.')
         return
     if user.id in active:
-        await message.reply_text('Предыдущее видео или фото ещё обрабатывается.')
+        await reply(message, 'Предыдущее видео или фото ещё обрабатывается.')
         return
     if len(active) >= MAX_ACTIVE:
-        await message.reply_text('Сейчас бот занят. Попробуй немного позже.')
+        await reply(message, 'Сейчас бот занят. Попробуй немного позже.')
         return
     active.add(user.id)
+    _, kind = media_type(message, ('photo', 'video', 'video_note', 'animation'))
+    LOG.info('Telegram recognition received (%s)', kind or 'unknown')
+
     async def process():
         try:
-            await recognize(message, context.user_data.get('region', DEFAULT_REGION))
+            await asyncio.wait_for(
+                recognize(message, context.user_data.get('region', DEFAULT_REGION)),
+                timeout=PHOTO_DEADLINE if kind == 'photo' else VIDEO_DEADLINE,
+            )
+        except TimeoutError:
+            LOG.warning('Recognition deadline reached (%s)', kind)
+            await reply(message, 'Поиск занял слишком много времени. Попробуй другой кадр или короткое видео.')
         finally:
             active.discard(user.id)
+            LOG.info('Telegram recognition finished (%s)', kind or 'unknown')
     context.application.create_task(process(), update=update)
 
 
@@ -120,8 +143,20 @@ async def log_error(update, context):
     LOG.error('Telegram update failed (%s)', type(context.error).__name__)
 
 
+async def check_telegram_connection(application):
+    try:
+        info = await application.bot.get_webhook_info(read_timeout=10, connect_timeout=10)
+        LOG.info('Telegram connection established; pending updates: %d; webhook configured: %s',
+                 info.pending_update_count, bool(info.url))
+        if info.last_error_date:
+            LOG.info('Telegram reported a previous webhook delivery error')
+    except TelegramError as error:
+        LOG.warning('Telegram connection check unavailable (%s)', type(error).__name__)
+
+
 def build_application(token):
-    application = Application.builder().token(token).connect_timeout(15).read_timeout(30).build()
+    application = (Application.builder().token(token).connect_timeout(15).read_timeout(20)
+                   .post_init(check_telegram_connection).build())
     private = filters.ChatType.PRIVATE & filters.UpdateType.MESSAGE
     application.add_handler(CommandHandler('start', start, filters=private))
     application.add_handler(CommandHandler('help', start, filters=private))
