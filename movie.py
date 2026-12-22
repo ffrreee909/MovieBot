@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import json
+import logging
 import os
 import re
 import unicodedata
@@ -13,6 +14,7 @@ from rate_limit import DailyBudget
 
 GEMINI_URL = 'https://generativelanguage.googleapis.com/v1beta/interactions'
 TMDB_URL = 'https://api.themoviedb.org/3/'
+LOG = logging.getLogger('moviebot.recognition')
 budget = DailyBudget(int(os.environ.get('GEMINI_REQUESTS_PER_DAY', '20')))
 
 PROMPT = """Identify a live-action or animated feature film or TV series using the supplied image(s).
@@ -51,33 +53,22 @@ def image_part(data):
     return {'type': 'image', 'mime_type': 'image/jpeg', 'data': base64.b64encode(data).decode('ascii')}
 
 
-async def identify(client, images, key):
-    primary_model = os.environ.get('GEMINI_MODEL', 'gemini-3.8-flash')
-    fallback_model = os.environ.get('GEMINI_FALLBACK_MODEL', 'gemini-3.5-flash-lite')
-    models = list(dict.fromkeys([primary_model, fallback_model]))
+async def identify(client, images, key, model):
+    if not budget.reserve():
+        raise SearchLimitReached('Дневной лимит распознавания исчерпан. Попробуй позже.')
     content = [{'type': 'text', 'text': PROMPT}, *map(image_part, images)]
-    for attempt, model in enumerate(models):
-        if not budget.reserve():
-            raise SearchLimitReached('Дневной лимит распознавания исчерпан. Попробуй позже.')
-        try:
-            response = await client.post(
-                GEMINI_URL,
-                headers={'x-goog-api-key': key, 'Api-Revision': '2026-05-20'},
-                json={
-                    'model': model,
-                    'input': content,
-                    'store': False,
-                    'generation_config': {'max_output_tokens': 2000, 'thinking_level': 'low'},
-                },
-                timeout=55,
-            )
-            response.raise_for_status()
-            break
-        except (httpx.HTTPStatusError, httpx.TransportError) as error:
-            retryable = not isinstance(error, httpx.HTTPStatusError) or error.response.status_code in (404, 500, 502, 503, 504)
-            if not retryable or attempt == len(models) - 1:
-                raise
-            await asyncio.sleep(1)
+    response = await client.post(
+        GEMINI_URL,
+        headers={'x-goog-api-key': key, 'Api-Revision': '2026-05-20'},
+        json={
+            'model': model,
+            'input': content,
+            'store': False,
+            'generation_config': {'max_output_tokens': 2000, 'thinking_level': 'low'},
+        },
+        timeout=35 if len(images) == 1 else 55,
+    )
+    response.raise_for_status()
     parts = [part.get('text', '') for step in response.json().get('steps', [])
              if step.get('type') == 'model_output' for part in step.get('content', [])
              if part.get('type') == 'text']
@@ -89,6 +80,7 @@ async def identify(client, images, key):
     candidates = result.get('candidates') if isinstance(result, dict) else None
     if not isinstance(candidates, list):
         raise ValueError('Не удалось прочитать результат распознавания.')
+    LOG.info('Gemini %s proposed %d candidates', model, len(candidates[:3]))
     return candidates[:3]
 
 
@@ -157,8 +149,9 @@ class Movie:
 async def lookup(client, key, candidate, region):
     if not isinstance(candidate, dict):
         return None
-    confidence = candidate.get('confidence')
-    media_type = candidate.get('media_type', 'movie')
+    confidence = str(candidate.get('confidence', '')).strip().lower()
+    media_type = str(candidate.get('media_type', 'movie')).strip().lower()
+    media_type = {'film': 'movie', 'series': 'tv', 'tv series': 'tv'}.get(media_type, media_type)
     if media_type not in ('movie', 'tv'):
         return None
     title_field, original_field, date_field, credits_field = (
@@ -169,6 +162,10 @@ async def lookup(client, key, candidate, region):
     year = candidate.get('year')
     visible_title = candidate.get('visible_title')
     visible_year = candidate.get('visible_year')
+    if isinstance(year, str) and re.fullmatch(r'\d{4}', year.strip()):
+        year = int(year)
+    if isinstance(visible_year, str) and re.fullmatch(r'\d{4}', visible_year.strip()):
+        visible_year = int(visible_year)
     printed_evidence = isinstance(visible_title, str) and bool(visible_title.strip()) and type(visible_year) is int
     if printed_evidence:
         title, year = visible_title, visible_year
@@ -192,30 +189,44 @@ async def lookup(client, key, candidate, region):
         language = 'ru-RU' if any('а' <= c.lower() <= 'я' or c.lower() == 'ё' for c in query) else 'en-US'
         search = await tmdb(client, key, f'search/{media_type}', query=query, year=year,
                             language=language, include_adult='false')
-        for item in search.get('results', []):
+        for item in search.get('results', [])[:5]:
             # For series, TMDB's year filter also covers the air dates of episodes.
             # A poster of a later season may therefore still resolve to the original series.
             year_matches = media_type == 'tv' or str(item.get(date_field, ''))[:4] == str(year)
-            if (normalized.intersection({normalize(item.get(title_field, '')), normalize(item.get(original_field, ''))})
-                    and year_matches and type(item.get('id')) is int):
+            if year_matches and type(item.get('id')) is int:
                 matches[item['id']] = item
     if not matches:
+        LOG.info('TMDB search returned no matching release year')
         return None
     names = candidate.get('actors')
     suggested_actors = {normalize(name) for name in names if isinstance(name, str) and name.strip()} if isinstance(names, list) else set()
     resolved = []
-    for item in list(matches.values())[:4]:
+    exact_first = sorted(matches.values(),
+                         key=lambda item: bool(normalized.intersection({
+                             normalize(item.get(title_field, '')), normalize(item.get(original_field, ''))})),
+                         reverse=True)
+    for item in exact_first[:4]:
         movie_id = item.get('id')
         if type(movie_id) is not int:
             continue
         details = await tmdb(client, key, f'{media_type}/{movie_id}', language='ru-RU',
-                             append_to_response=f'{credits_field},watch/providers')
+                             append_to_response=f'{credits_field},watch/providers,alternative_titles')
+        aliases = details.get('alternative_titles') or {}
+        alternative_names = aliases.get('titles') or aliases.get('results') or []
+        catalog_names = {normalize(name) for name in (
+            item.get(title_field, ''), item.get(original_field, ''),
+            details.get(title_field, ''), details.get(original_field, ''),
+            *(entry.get('title', '') for entry in alternative_names),
+        )}
+        if not normalized.intersection(catalog_names):
+            continue
         cast = (details.get(credits_field) or {}).get('cast', [])
         matched_actors = [person['name'] for person in cast
                           if normalize(person.get('original_name', '')) in suggested_actors
                           or normalize(person.get('name', '')) in suggested_actors]
         resolved.append((details, matched_actors))
     if not resolved:
+        LOG.info('TMDB title aliases did not verify any of %d search results', len(matches))
         return None
     resolved.sort(key=lambda result: len(result[1]), reverse=True)
     if len(resolved) > 1 and len(resolved[0][1]) == len(resolved[1][1]):
@@ -246,10 +257,25 @@ async def lookup(client, key, candidate, region):
 
 
 async def find_movies(client, images, gemini_key, tmdb_key, region):
-    candidates = await identify(client, images, gemini_key)
-    movies = []
-    for candidate in candidates:
-        movie = await lookup(client, tmdb_key, candidate, region)
-        if movie and all((movie.media_type, movie.id) != (previous.media_type, previous.id) for previous in movies):
-            movies.append(movie)
-    return movies
+    primary_model = os.environ.get('GEMINI_MODEL', 'gemini-3.8-flash')
+    fallback_model = os.environ.get('GEMINI_FALLBACK_MODEL', 'gemini-3.5-flash-lite')
+    models = list(dict.fromkeys([primary_model, fallback_model]))
+    for attempt, model in enumerate(models):
+        try:
+            candidates = await identify(client, images, gemini_key, model)
+        except (httpx.HTTPStatusError, httpx.TransportError) as error:
+            retryable = not isinstance(error, httpx.HTTPStatusError) or error.response.status_code in (404, 500, 502, 503, 504)
+            if not retryable or attempt == len(models) - 1:
+                raise
+            LOG.info('Gemini %s unavailable; trying the alternative model', model)
+            await asyncio.sleep(1)
+            continue
+        movies = []
+        for candidate in candidates:
+            movie = await lookup(client, tmdb_key, candidate, region)
+            if movie and all((movie.media_type, movie.id) != (previous.media_type, previous.id) for previous in movies):
+                movies.append(movie)
+        LOG.info('Gemini %s: %d catalog-confirmed titles', model, len(movies))
+        if movies:
+            return movies
+    return []
