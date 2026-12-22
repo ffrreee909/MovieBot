@@ -52,4 +52,3 @@ This product uses the TMDB API but is not endorsed or certified by TMDB.
 - [TMDB API для некоммерческих проектов](https://developer.themoviedb.org/docs/faq)
 - [JustWatch / TMDB Watch Providers](https://developer.themoviedb.org/reference/movie-watch-providers)
 - [Gemini API](https://ai.google.dev/gemini-api/docs/pricing)
-

@@ -178,4 +178,3 @@ async def find_movies(client, images, gemini_key, tmdb_key, region):
         if movie and all(movie.id != previous.id for previous in movies):
             movies.append(movie)
     return movies
-
