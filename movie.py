@@ -1,6 +1,7 @@
 import base64
 import json
 import os
+import re
 import unicodedata
 from dataclasses import dataclass
 from datetime import date
@@ -68,8 +69,13 @@ async def identify(client, images, key):
 
 
 async def tmdb(client, key, path, **params):
-    response = await client.get(TMDB_URL + path, params=params,
-                                headers={'Authorization': 'Bearer ' + key, 'Accept': 'application/json'})
+    headers = {'Accept': 'application/json'}
+    # TMDB supports both its short v3 API key and the longer API Read Access Token.
+    if re.fullmatch(r'[0-9a-fA-F]{32}', key):
+        params['api_key'] = key
+    else:
+        headers['Authorization'] = 'Bearer ' + key.removeprefix('Bearer ').strip()
+    response = await client.get(TMDB_URL + path, params=params, headers=headers)
     response.raise_for_status()
     return response.json()
 

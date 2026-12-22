@@ -54,8 +54,8 @@ async def recognize(message, region=DEFAULT_REGION):
     try:
         images = await frames(message)
         async with httpx.AsyncClient(timeout=30, follow_redirects=False) as client:
-            movies = await find_movies(client, images, os.environ['GEMINI_API_KEY'],
-                                       os.environ['TMDB_API_TOKEN'], region)
+            movies = await find_movies(client, images, os.environ['GEMINI_API_KEY'].strip(),
+                                       os.environ['TMDB_API_TOKEN'].strip(), region)
         if not movies:
             await message.reply_text('Фильм пока не удалось уверенно определить. '
                                      'Пришли более чёткий кадр или фрагмент с другой сценой.')
@@ -72,11 +72,21 @@ async def recognize(message, region=DEFAULT_REGION):
         await message.reply_text(str(error))
     except httpx.HTTPStatusError as error:
         status = error.response.status_code
-        LOG.warning('External service returned %s', status)
+        provider = {
+            'generativelanguage.googleapis.com': 'Gemini',
+            'api.themoviedb.org': 'TMDB',
+        }.get(error.request.url.host, 'Поисковый сервис')
+        LOG.warning('%s request failed (HTTP %s)', provider, status)
         if status == 429:
-            await message.reply_text('Лимит поискового сервиса временно исчерпан. Попробуй позже.')
+            await message.reply_text(f'{provider}: временно исчерпан лимит запросов. Попробуй позже.')
+        elif status in (401, 403):
+            await message.reply_text(f'{provider}: доступ к API отклонён. Проверь ключ и доступ API.')
+        elif status == 404:
+            await message.reply_text(f'{provider}: API или выбранная модель не найдены.')
+        elif status == 400:
+            await message.reply_text(f'{provider}: отклонён запрос к API. Проверь настройки.')
         else:
-            await message.reply_text('Поисковый сервис временно недоступен. Попробуй позже.')
+            await message.reply_text(f'{provider}: сервис временно недоступен. Попробуй позже.')
     except ValueError as error:
         await message.reply_text(str(error) if type(error) is ValueError else 'Не удалось обработать файл.')
     except (httpx.HTTPError, OSError, TimeoutError, TelegramError) as error:
