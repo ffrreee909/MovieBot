@@ -173,7 +173,7 @@ async def lookup(client, key, candidate, region):
         return None
     if not isinstance(title, str) or not title.strip() or type(year) is not int or not 1888 <= year <= date.today().year + 2:
         return None
-    title = title.strip()[:150]
+    title = re.sub(r'\s*\(\d{4}\)$', '', title.strip())[:150]
     evidence = candidate.get('evidence')
     if not isinstance(evidence, str) or not evidence.strip():
         return None
@@ -181,25 +181,35 @@ async def lookup(client, key, candidate, region):
     for variant in (candidate.get('title'), candidate.get('localized_title')):
         if isinstance(variant, str) and variant.strip() and normalize(variant) not in {normalize(t) for t in titles}:
             titles.append(variant.strip()[:150])
-    normalized = {normalize(t) for t in titles}
-    matches = {}
-    for query in titles[:3]:
-        # A localized movie listing may be the only recognizable part of a recent film.
-        # Query the Russian catalog for Cyrillic text and English for other titles.
-        language = 'ru-RU' if any('а' <= c.lower() <= 'я' or c.lower() == 'ё' for c in query) else 'en-US'
-        search = await tmdb(client, key, f'search/{media_type}', query=query, year=year,
-                            language=language, include_adult='false')
-        for item in search.get('results', [])[:5]:
-            # For series, TMDB's year filter also covers the air dates of episodes.
-            # A poster of a later season may therefore still resolve to the original series.
-            year_matches = media_type == 'tv' or str(item.get(date_field, ''))[:4] == str(year)
-            if year_matches and type(item.get('id')) is int:
-                matches[item['id']] = item
-    if not matches:
-        LOG.info('TMDB search returned no matching release year')
-        return None
+    normalized = {normalize(re.sub(r'\s*\(\d{4}\)$', '', t)) for t in titles}
     names = candidate.get('actors')
     suggested_actors = {normalize(name) for name in names if isinstance(name, str) and name.strip()} if isinstance(names, list) else set()
+    matches = {}
+    require_actor_match = False
+    for include_year in (True, False):
+        if not include_year and (matches or not suggested_actors):
+            break
+        for query in titles[:3]:
+            # Search in the language of the visible title and allow TMDB aliases.
+            language = 'ru-RU' if any('а' <= c.lower() <= 'я' or c.lower() == 'ё' for c in query) else 'en-US'
+            params = {'query': re.sub(r'\s*\(\d{4}\)$', '', query),
+                      'language': language, 'include_adult': 'false'}
+            if include_year:
+                params['year'] = year
+            search = await tmdb(client, key, f'search/{media_type}', **params)
+            for item in search.get('results', [])[:5]:
+                # For series, year may refer to an episode of a later season.
+                year_matches = not include_year or media_type == 'tv' or str(item.get(date_field, ''))[:4] == str(year)
+                if year_matches and type(item.get('id')) is int:
+                    matches[item['id']] = item
+        if matches:
+            require_actor_match = not include_year
+            break
+    if not matches:
+        LOG.info('TMDB search returned no results for title')
+        return None
+    if require_actor_match:
+        LOG.info('TMDB retrying title without release year; actor match required')
     resolved = []
     exact_first = sorted(matches.values(),
                          key=lambda item: bool(normalized.intersection({
@@ -224,6 +234,8 @@ async def lookup(client, key, candidate, region):
         matched_actors = [person['name'] for person in cast
                           if normalize(person.get('original_name', '')) in suggested_actors
                           or normalize(person.get('name', '')) in suggested_actors]
+        if require_actor_match and not matched_actors:
+            continue
         resolved.append((details, matched_actors))
     if not resolved:
         LOG.info('TMDB title aliases did not verify any of %d search results', len(matches))
@@ -267,7 +279,8 @@ async def find_movies(client, images, gemini_key, tmdb_key, region):
             retryable = not isinstance(error, httpx.HTTPStatusError) or error.response.status_code in (404, 500, 502, 503, 504)
             if not retryable or attempt == len(models) - 1:
                 raise
-            LOG.info('Gemini %s unavailable; trying the alternative model', model)
+            LOG.info('Gemini %s unavailable (%s); trying the alternative model', model,
+                     error.response.status_code if isinstance(error, httpx.HTTPStatusError) else type(error).__name__)
             await asyncio.sleep(1)
             continue
         movies = []
