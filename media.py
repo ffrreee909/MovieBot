@@ -42,11 +42,37 @@ async def download(media, destination):
         raise ValueError('Файл больше 20 МБ.')
 
 
+def remove_letterbox(image):
+    """Remove broad, nearly black bands around landscape footage in vertical edits."""
+    width, height = image.size
+    if height < width or height < 100:
+        return image
+    preview = image.convert('L').resize((128, 128))
+    rows = [sum(pixel > 22 for pixel in preview.crop((0, row, 128, row + 1)).getdata()) / 128
+            for row in range(128)]
+    # Ignore small watermarks in black margins by requiring several broad picture rows.
+    picture_rows = [row for row in range(126) if min(rows[row:row + 3]) >= 0.28]
+    if not picture_rows:
+        return image
+    top = picture_rows[0]
+    bottom = picture_rows[-1] + 3
+    if top < 8 or 128 - bottom < 8 or abs(top - (128 - bottom)) > 16:
+        return image
+    if max(rows[:max(1, top - 1)]) > 0.35 or max(rows[min(127, bottom + 1):]) > 0.35:
+        return image
+    y1 = max(0, (top - 1) * height // 128)
+    y2 = min(height, (bottom + 1) * height // 128)
+    cropped_height = y2 - y1
+    if cropped_height > 0 and 1.2 <= width / cropped_height <= 2.8:
+        return image.crop((0, y1, width, y2))
+    return image
+
+
 def jpeg(data):
     with Image.open(BytesIO(data)) as image:
         if image.width * image.height > 25_000_000:
             raise ValueError('Изображение слишком большое.')
-        image = ImageOps.exif_transpose(image)
+        image = remove_letterbox(ImageOps.exif_transpose(image))
         image.thumbnail((1000, 1000))
         with BytesIO() as result:
             image.convert('RGB').save(result, format='JPEG', quality=90)
