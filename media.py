@@ -12,7 +12,6 @@ from imageio_ffmpeg import get_ffmpeg_exe
 MAX_MEDIA = 20_000_000
 MAX_VIDEO_SECONDS = 180
 VIDEO_EXTENSIONS = {'.mp4', '.mov', '.mkv', '.avi', '.webm', '.m4v', '.mpeg', '.mpg'}
-AUDIO_EXTENSIONS = {'.mp3', '.wav', '.m4a', '.aac', '.ogg', '.opus', '.flac'}
 IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.webp', '.bmp'}
 
 
@@ -25,8 +24,7 @@ def media_type(message, media_types):
     if document:
         extension = Path(document.file_name or '').suffix.lower()
         mime = document.mime_type or ''
-        for kind, extensions in [('video', VIDEO_EXTENSIONS), ('audio', AUDIO_EXTENSIONS),
-                                 ('photo', IMAGE_EXTENSIONS)]:
+        for kind, extensions in [('video', VIDEO_EXTENSIONS), ('photo', IMAGE_EXTENSIONS)]:
             if kind in media_types and (extension in extensions or mime.startswith(
                     ('image/' if kind == 'photo' else kind + '/'))):
                 return document, kind

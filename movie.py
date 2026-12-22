@@ -113,7 +113,6 @@ class Movie:
     votes: int
     evidence: str
     actors: list[str]
-    confidence: str
     watch_url: str | None = None
     providers: dict | None = None
     media_type: str = 'movie'
@@ -264,7 +263,7 @@ async def lookup(client, key, candidate, region):
     votes = details.get('vote_count') or 0
     return Movie(details['id'], details.get(title_field) or title, details.get(original_field) or title,
                  release, details.get('vote_average') if votes else None, votes, evidence.strip()[:400],
-                 matched_actors[:3], confidence if confidence in ('high', 'medium') else 'medium', watch_url, providers,
+                 matched_actors[:3], watch_url, providers,
                  media_type, details.get('number_of_seasons') if media_type == 'tv' else None)
 
 
