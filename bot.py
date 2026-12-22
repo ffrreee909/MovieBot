@@ -15,9 +15,9 @@ from rate_limit import RateLimit
 
 
 LOG = logging.getLogger('moviebot')
-HELP = ('🎬 Пришли скриншот фильма или короткое видео до 20 МБ.\n'
-        'Я подберу название фильма, дату выхода, рейтинг и доступные сервисы просмотра.\n'
-        'Для распознавания кадры отправляются Google Gemini. Сведения о фильме — TMDB, '
+HELP = ('🎬 Пришли скриншот фильма или сериала либо короткое видео до 20 МБ.\n'
+        'Я подберу название, дату выхода, рейтинг и доступные сервисы просмотра.\n'
+        'Для распознавания кадры отправляются Google Gemini. Сведения о фильмах и сериалах — TMDB, '
         'доступность для просмотра — JustWatch. /about')
 CREDITS = ('This product uses the TMDB API but is not endorsed or certified by TMDB.\n'
            'Данные о просмотре предоставлены JustWatch.\n'
@@ -50,20 +50,20 @@ async def region_command(update, context):
 
 
 async def recognize(message, region=DEFAULT_REGION):
-    await message.reply_text('🔎 Ищу фильм…')
+    await message.reply_text('🔎 Ищу фильм или сериал…')
     try:
         images = await frames(message)
         async with httpx.AsyncClient(timeout=30, follow_redirects=False) as client:
             movies = await find_movies(client, images, os.environ['GEMINI_API_KEY'].strip(),
                                        os.environ['TMDB_API_TOKEN'].strip(), region)
         if not movies:
-            await message.reply_text('Фильм пока не удалось уверенно определить. '
+            await message.reply_text('Фильм или сериал пока не удалось уверенно определить. '
                                      'Пришли более чёткий кадр или фрагмент с другой сценой.')
             return
         if len(movies) > 1:
-            await message.reply_text('Нашлось несколько возможных фильмов. Сравни варианты.')
+            await message.reply_text('Нашлось несколько возможных вариантов. Сравни результаты.')
         for movie in movies:
-            buttons = [InlineKeyboardButton('TMDB', url=f'https://www.themoviedb.org/movie/{movie.id}')]
+            buttons = [InlineKeyboardButton('TMDB', url=f'https://www.themoviedb.org/{movie.media_type}/{movie.id}')]
             if movie.watch_url:
                 buttons.append(InlineKeyboardButton('Где смотреть', url=movie.watch_url))
             await message.reply_text(movie.message(region), reply_markup=InlineKeyboardMarkup([buttons]),
