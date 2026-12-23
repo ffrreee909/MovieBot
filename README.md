@@ -25,7 +25,7 @@ pip install -r requirements.txt
 | GEMINI_API_KEY | Отдельный ключ Google AI Studio |
 | TMDB_API_TOKEN | API Read Access Token из настроек TMDB |
 | GEMINI_MODEL | Модель Gemini, по умолчанию gemini-3.8-flash |
-| GEMINI_FALLBACK_MODEL | Резервная модель при временном сбое, по умолчанию gemini-3.5-flash-lite |
+| GEMINI_FALLBACK_MODEL | Последняя резервная модель, по умолчанию gemini-3.5-flash-lite (перед ней проверяется Gemini 3.6 Flash) |
 | WATCH_REGION | Код страны по умолчанию, RU. Пользователь может изменить командой /region |
 | GEMINI_REQUESTS_PER_DAY | Дневной бюджет распознавания одного экземпляра, по умолчанию 20 |
 
