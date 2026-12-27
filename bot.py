@@ -13,7 +13,7 @@ from telegram.ext import Application, CommandHandler, MessageHandler, filters
 from movie import SearchLimitReached, find_movies
 from media import frames, media_type
 from rate_limit import RateLimit
-from user_stats import UserStats, owner_keyboard
+from user_stats import UserStats, is_stats_owner, owner_keyboard
 
 
 LOG = logging.getLogger('moviebot')
@@ -59,6 +59,10 @@ async def start(update, context):
 
 
 async def stop(update, context):
+    if not is_stats_owner(update.effective_user.id):
+        if control_limit.allow(update.effective_user.id):
+            await reply(update.effective_message, 'Эта кнопка доступна владельцу.', reply_markup=CONTROL_KEYBOARD)
+        return
     context.user_data['paused'] = True
     task = jobs.get(update.effective_user.id)
     if task is not None and not task.done():
