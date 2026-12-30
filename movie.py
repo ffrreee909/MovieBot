@@ -192,7 +192,7 @@ async def lookup(client, key, candidate, region):
     suggested_actors = {normalize(name) for name in names if isinstance(name, str) and name.strip()} if isinstance(names, list) else set()
     matches = {}
     require_actor_match = False
-    allow_unknown_year = printed_evidence or bool(suggested_actors) or (year is None and confidence == 'high')
+    allow_unknown_year = printed_evidence or bool(suggested_actors) or confidence == 'high'
     for include_year in ((True, False) if year is not None else (False,)):
         if not include_year and (matches or not allow_unknown_year):
             break
@@ -202,11 +202,11 @@ async def lookup(client, key, candidate, region):
             params = {'query': re.sub(r'\s*\(\d{4}\)$', '', query),
                       'language': language, 'include_adult': 'false'}
             if include_year:
-                params['year'] = year
+                params['first_air_date_year' if media_type == 'tv' else 'year'] = year
             search = await tmdb(client, key, f'search/{media_type}', **params)
             for item in search.get('results', [])[:5]:
                 # For series, year may refer to an episode of a later season.
-                year_matches = not include_year or media_type == 'tv' or str(item.get(date_field, ''))[:4] == str(year)
+                year_matches = not include_year or str(item.get(date_field, ''))[:4] == str(year)
                 if year_matches and type(item.get('id')) is int:
                     matches[item['id']] = item
         if matches:
@@ -236,6 +236,8 @@ async def lookup(client, key, candidate, region):
             *(entry.get('title', '') for entry in alternative_names),
         )}
         if not normalized.intersection(catalog_names):
+            continue
+        if printed_evidence and normalize(visible_title) not in catalog_names:
             continue
         cast = (details.get(credits_field) or {}).get('cast', [])
         matched_actors = [person['name'] for person in cast
