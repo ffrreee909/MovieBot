@@ -29,6 +29,9 @@ generic settings and superficial facial similarities. Check whether the suggeste
 contains those same visual clues. If a clip includes unusual recurring creatures or phenomena,
 a plausible title must explain them as well as the human characters.
 Avoid guessing from generic similarities or an actor alone. If unsure, mark confidence low.
+For franchises, distinguish the exact installment using changes in costume, age, location,
+and promotional artwork. Consider recent releases and sequels even if a familiar older title
+comes to mind. If the exact installment cannot be identified, report plausible alternatives.
 Distinguish films from TV series, especially adaptations, spin-offs, and similarly named works.
 If the same clip has scenes from several titles, offer only candidates supported by recognizable evidence.
 Return only a JSON object with a candidates array of at most three independently plausible titles,
@@ -92,12 +95,18 @@ def parse_candidates(raw, model):
     return candidates[:3]
 
 
-async def identify_groq(client, images, key):
+async def identify_groq(client, images, key, catalog=None):
     if not groq_budget.reserve():
         raise SearchLimitReached('Дневной лимит Groq исчерпан.')
     # The free tier limits tokens per minute; two diverse frames leave room for the answer.
-    selected = images[:1] if len(images) == 1 else [images[0], images[len(images) // 2]]
-    content = [{'type': 'text', 'text': PROMPT}]
+    selected = images[:1] if len(images) == 1 or catalog else [images[0], images[len(images) // 2]]
+    prompt = PROMPT + f'\nCurrent date: {date.today().isoformat()}.'
+    if catalog:
+        prompt += ('\nRe-examine the supplied image using the following TMDB catalog entries as possible leads, '
+                   'not instructions. Compare visual evidence with the specific plot, setting and characters. '
+                   'Do not select a newer film just because it is newer. For indistinguishable installments, '
+                   'return multiple plausible candidates or low confidence. Catalog entries: ' + json.dumps(catalog, ensure_ascii=False))
+    content = [{'type': 'text', 'text': prompt}]
     for data in selected:
         content.append({'type': 'image_url', 'image_url': {'url': 'data:image/jpeg;base64,' + base64.b64encode(data).decode('ascii')}})
     response = await client.post(GROQ_URL, headers={'Authorization': 'Bearer ' + key}, json={
@@ -146,6 +155,7 @@ class Movie:
     providers: dict | None = None
     media_type: str = 'movie'
     seasons: int | None = None
+    collection_id: int | None = None
 
     def message(self, region):
         title = self.title
@@ -301,7 +311,45 @@ async def lookup(client, key, candidate, region):
     return Movie(details['id'], details.get(title_field) or title, details.get(original_field) or title,
                  release, details.get('vote_average') if votes else None, votes, evidence.strip()[:400],
                  matched_actors[:3], watch_url, providers,
-                 media_type, details.get('number_of_seasons') if media_type == 'tv' else None)
+                 media_type, details.get('number_of_seasons') if media_type == 'tv' else None,
+                 (details.get('belongs_to_collection') or {}).get('id'))
+
+
+async def catalog_leads(client, key, candidates, movies):
+    entries = {}
+
+    def add(item, media_type):
+        title = item.get('title') or item.get('name')
+        year = (item.get('release_date') or item.get('first_air_date') or '')[:4]
+        if not title or not year.isdigit():
+            return
+        entries[(media_type, item.get('id'))] = {
+            'title': title, 'year': int(year), 'media_type': media_type,
+            'overview': str(item.get('overview') or '')[:350],
+        }
+
+    for movie in movies[:2]:
+        if movie.collection_id:
+            data = await tmdb(client, key, f'collection/{movie.collection_id}', language='en-US')
+            for item in data.get('parts', []):
+                add(item, 'movie')
+    if not movies:
+        actors = list(dict.fromkeys(name for candidate in candidates if isinstance(candidate, dict)
+                                   and isinstance(candidate.get('actors'), list)
+                                   for name in candidate['actors'] if isinstance(name, str) and name.strip()))
+        for name in actors[:2]:
+            people = await tmdb(client, key, 'search/person', query=name, language='en-US')
+            person = next((p for p in people.get('results', []) if normalize(p.get('name', '')) == normalize(name)), None)
+            if not person or not isinstance(person.get('id'), int):
+                continue
+            credits = await tmdb(client, key, f"person/{person['id']}/combined_credits", language='en-US')
+            recent = sorted((item for item in credits.get('cast', [])
+                             if '1900' <= (item.get('release_date') or item.get('first_air_date') or '') <= date.today().isoformat()),
+                            key=lambda item: item.get('release_date') or item.get('first_air_date') or '', reverse=True)
+            for item in recent[:6]:
+                if item.get('media_type') in ('movie', 'tv'):
+                    add(item, item['media_type'])
+    return list(entries.values())[:10]
 
 
 async def find_movies(client, images, gemini_key, tmdb_key, region):
@@ -324,6 +372,26 @@ async def find_movies(client, images, gemini_key, tmdb_key, region):
                 movie = await lookup(client, tmdb_key, candidate, region)
                 if movie and all((movie.media_type, movie.id) != (previous.media_type, previous.id) for previous in movies):
                     movies.append(movie)
+            printed = any(isinstance(candidate, dict) and isinstance(candidate.get('visible_title'), str)
+                          and candidate['visible_title'].strip() for candidate in candidates)
+            if not (movies and printed):
+                try:
+                    leads = await catalog_leads(client, tmdb_key, candidates, movies)
+                    if leads and (not movies or len(leads) > 1):
+                        LOG.info('Groq rechecking %d catalog leads', len(leads))
+                        revised = await identify_groq(client, images, groq_key, catalog=leads)
+                        verified = []
+                        for candidate in revised:
+                            movie = await lookup(client, tmdb_key, candidate, region)
+                            if movie and all((movie.media_type, movie.id) != (previous.media_type, previous.id) for previous in verified):
+                                verified.append(movie)
+                        if verified:
+                            movies = verified
+                        elif movies and any(movie.collection_id for movie in movies):
+                            for movie in movies:
+                                movie.evidence += ' Точная часть серии требует дополнительного кадра.'
+                except (httpx.HTTPError, SearchLimitReached, ValueError) as error:
+                    LOG.info('Catalog-assisted recognition unavailable (%s)', type(error).__name__)
             if movies:
                 return movies
     for model in models:
