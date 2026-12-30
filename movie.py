@@ -13,6 +13,7 @@ import httpx
 from PIL import Image, ImageChops, ImageOps, ImageStat
 
 from rate_limit import DailyBudget
+from media import frame_quality, signature_distance, visual_signature
 
 GEMINI_URL = 'https://generativelanguage.googleapis.com/v1beta/interactions'
 GROQ_URL = 'https://api.groq.com/openai/v1/chat/completions'
@@ -65,6 +66,7 @@ def image_part(data):
 async def identify(client, images, key, model):
     if not budget.reserve():
         raise SearchLimitReached('Дневной лимит распознавания исчерпан. Попробуй позже.')
+    images = representative_frames(images, 6)
     content = [{'type': 'text', 'text': PROMPT}, *map(image_part, images)]
     response = await client.post(
         GEMINI_URL,
@@ -75,7 +77,7 @@ async def identify(client, images, key, model):
             'store': False,
             'generation_config': {'max_output_tokens': 2000, 'thinking_level': 'low'},
         },
-        timeout=25 if len(images) == 1 else 45,
+        timeout=25 if len(images) == 1 else 30,
     )
     response.raise_for_status()
     parts = [part.get('text', '') for step in response.json().get('steps', [])
@@ -100,9 +102,11 @@ def parse_candidates(raw, model):
 async def identify_groq(client, images, key, catalog=None):
     if not groq_budget.reserve():
         raise SearchLimitReached('Дневной лимит Groq исчерпан.')
-    # The free tier limits tokens per minute; two diverse frames leave room for the answer.
-    selected = images[:1] if len(images) == 1 or catalog else [images[0], images[len(images) // 2]]
+    selected = representative_frames(images, 4)
     prompt = PROMPT + f'\nCurrent date: {date.today().isoformat()}.'
+    if len(selected) > 1:
+        prompt += '\nThe input is a contact sheet of distinct frames from one video. Examine every panel independently.'
+        selected = [contact_sheet(selected)]
     if catalog:
         context = [{key: lead[key] for key in ('title', 'year', 'media_type', 'overview')} for lead in catalog]
         prompt += ('\nRe-examine the supplied image using the following TMDB catalog entries as possible leads, '
@@ -123,6 +127,33 @@ async def identify_groq(client, images, key, catalog=None):
         return parse_candidates(raw, 'Groq Qwen')
     except (KeyError, IndexError, TypeError, AttributeError) as error:
         raise ValueError('Некорректный результат Groq') from error
+
+
+def representative_frames(images, limit):
+    if len(images) <= limit:
+        return images
+    signatures = [visual_signature(data) for data in images]
+    chosen = [max(range(len(images)), key=lambda index: frame_quality(images[index]))]
+    while len(chosen) < limit:
+        remaining = [index for index in range(len(images)) if index not in chosen]
+        best = max(remaining, key=lambda index: min(signature_distance(signatures[index], signatures[other]) for other in chosen))
+        if min(signature_distance(signatures[best], signatures[other]) for other in chosen) < 0.04:
+            break
+        chosen.append(best)
+    return [images[index] for index in sorted(chosen)]
+
+
+def contact_sheet(images):
+    sheet = Image.new('RGB', (1280, 720 if len(images) > 2 else 360), 'black')
+    for index, data in enumerate(images):
+        image = Image.open(BytesIO(data)).convert('RGB')
+        image.thumbnail((632, 352), Image.Resampling.LANCZOS)
+        x = index % 2 * 640 + (640 - image.width) // 2
+        y = index // 2 * 360 + (360 - image.height) // 2
+        sheet.paste(image, (x, y))
+    output = BytesIO()
+    sheet.save(output, format='JPEG', quality=88)
+    return output.getvalue()
 
 
 async def tmdb(client, key, path, **params):
@@ -367,7 +398,7 @@ def reference_distance(source, reference):
 
 
 async def match_catalog_images(client, key, images, leads):
-    query = Image.open(BytesIO(images[0])).convert('RGB')
+    queries = [Image.open(BytesIO(data)).convert('RGB') for data in representative_frames(images, 3)]
     semaphore = asyncio.Semaphore(5)
 
     async def compare(path):
@@ -378,7 +409,7 @@ async def match_catalog_images(client, key, images, leads):
                 response = await client.get('https://image.tmdb.org/t/p/w500' + path, timeout=5)
                 response.raise_for_status()
             reference = Image.open(BytesIO(response.content)).convert('RGB')
-            return reference_distance(query, reference)
+            return min(reference_distance(query, reference) for query in queries)
         except (OSError, ValueError, httpx.HTTPError):
             return 1.0
 
