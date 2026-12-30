@@ -19,7 +19,7 @@ from user_stats import UserStats, is_stats_owner, owner_keyboard
 LOG = logging.getLogger('moviebot')
 HELP = ('🎬 Пришли скриншот фильма или сериала либо короткое видео до 20 МБ.\n'
         'Я подберу название, дату выхода, рейтинг и доступные сервисы просмотра.\n'
-        'Для распознавания кадры отправляются Google Gemini. Сведения о фильмах и сериалах — TMDB, '
+        'Для распознавания кадры отправляются Google Gemini и Groq (если подключён). Сведения о фильмах и сериалах — TMDB, '
         'доступность для просмотра — JustWatch. /about')
 CREDITS = ('This product uses the TMDB API but is not endorsed or certified by TMDB.\n'
            'Данные о просмотре предоставлены JustWatch.\n'
@@ -125,6 +125,7 @@ async def recognize(message, region=DEFAULT_REGION):
         status = error.response.status_code
         provider = {
             'generativelanguage.googleapis.com': 'Gemini',
+            'api.groq.com': 'Groq',
             'api.themoviedb.org': 'TMDB',
         }.get(error.request.url.host, 'Поисковый сервис')
         LOG.warning('%s request failed (HTTP %s)', provider, status)
