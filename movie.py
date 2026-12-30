@@ -511,7 +511,9 @@ async def find_movies(client, images, gemini_key, tmdb_key, region):
                                 movie.evidence += ' Точная часть серии требует дополнительного кадра.'
                 except (httpx.HTTPError, SearchLimitReached, ValueError) as error:
                     LOG.info('Catalog-assisted recognition unavailable (%s)', type(error).__name__)
-            if movies and len(candidates) > 1 and not printed and not reference:
+            if movies and not printed and not reference and (
+                len(candidates) > 1 or len(movies) > 1 or any(movie.collection_id for movie in movies)
+            ):
                 deferred_movies = movies
                 models = sorted(models, key=lambda model: model != 'gemini-3.6-flash')
                 LOG.info('Ambiguous Groq candidates; requesting independent verification')
@@ -547,13 +549,14 @@ async def find_movies(client, images, gemini_key, tmdb_key, region):
             if deferred_movies:
                 ids = {(item.media_type, item.id) for item in deferred_movies}
                 consistent = [item for item in movies if (item.media_type, item.id) in ids]
-                if consistent:
+                if len(movies) == 1 and consistent:
                     return consistent
                 for item in movies:
                     item.evidence += ' Результат отличается от предположения другой модели.'
                 for item in deferred_movies:
                     item.evidence += ' Результат отличается от предположения другой модели.'
-                return (movies + deferred_movies)[:3]
+                gemini_ids = {(item.media_type, item.id) for item in movies}
+                return (movies + [item for item in deferred_movies if (item.media_type, item.id) not in gemini_ids])[:3]
             return movies
     if deferred_movies:
         for item in deferred_movies:
