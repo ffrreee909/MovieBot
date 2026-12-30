@@ -366,6 +366,25 @@ async def catalog_leads(client, key, candidates, movies):
             'backdrop_path': item.get('backdrop_path'),
         }
 
+    # An uncertain title can still be verified by an actual matching catalog image.
+    if not movies or len(candidates) > 1:
+        for candidate in candidates[:3]:
+            if not isinstance(candidate, dict):
+                continue
+            title = candidate.get('title')
+            kind = candidate.get('media_type', 'movie')
+            if not isinstance(title, str) or not title.strip() or kind not in ('movie', 'tv'):
+                continue
+            query = title.strip()[:150]
+            found = await tmdb(client, key, f'search/{kind}', query=query, language='en-US', include_adult='false')
+            candidates_with_title = [item for item in found.get('results', [])[:6]
+                                     if normalize(query) in {normalize(item.get('title') or item.get('name') or ''),
+                                                             normalize(item.get('original_title') or item.get('original_name') or '')}]
+            year = candidate.get('year')
+            candidates_with_title.sort(key=lambda item: (item.get('release_date') or item.get('first_air_date') or '')[:4] != str(year))
+            for item in candidates_with_title[:2]:
+                add(item, kind)
+
     for movie in movies[:2]:
         if movie.collection_id:
             data = await tmdb(client, key, f'collection/{movie.collection_id}', language='en-US')
@@ -442,6 +461,7 @@ async def find_movies(client, images, gemini_key, tmdb_key, region):
     models = list(dict.fromkeys([primary_model, 'gemini-3.6-flash', fallback_model]))
     last_error = None
     completed = False
+    deferred_movies = []
     groq_key = os.environ.get('GROQ_API_KEY', '').strip()
     if groq_key:
         try:
@@ -458,6 +478,7 @@ async def find_movies(client, images, gemini_key, tmdb_key, region):
                     movies.append(movie)
             printed = any(isinstance(candidate, dict) and isinstance(candidate.get('visible_title'), str)
                           and candidate['visible_title'].strip() for candidate in candidates)
+            reference = None
             if not (movies and printed):
                 try:
                     leads = await catalog_leads(client, tmdb_key, candidates, movies)
@@ -490,7 +511,11 @@ async def find_movies(client, images, gemini_key, tmdb_key, region):
                                 movie.evidence += ' Точная часть серии требует дополнительного кадра.'
                 except (httpx.HTTPError, SearchLimitReached, ValueError) as error:
                     LOG.info('Catalog-assisted recognition unavailable (%s)', type(error).__name__)
-            if movies:
+            if movies and len(candidates) > 1 and not printed and not reference:
+                deferred_movies = movies
+                models = sorted(models, key=lambda model: model != 'gemini-3.6-flash')
+                LOG.info('Ambiguous Groq candidates; requesting independent verification')
+            elif movies:
                 return movies
     for model in models:
         try:
@@ -519,7 +544,21 @@ async def find_movies(client, images, gemini_key, tmdb_key, region):
                 movies.append(movie)
         LOG.info('Gemini %s: %d catalog-confirmed titles', model, len(movies))
         if movies:
+            if deferred_movies:
+                ids = {(item.media_type, item.id) for item in deferred_movies}
+                consistent = [item for item in movies if (item.media_type, item.id) in ids]
+                if consistent:
+                    return consistent
+                for item in movies:
+                    item.evidence += ' Результат отличается от предположения другой модели.'
+                for item in deferred_movies:
+                    item.evidence += ' Результат отличается от предположения другой модели.'
+                return (movies + deferred_movies)[:3]
             return movies
+    if deferred_movies:
+        for item in deferred_movies:
+            item.evidence += ' Независимая проверка не подтвердила этот вариант.'
+        return deferred_movies
     if not completed and last_error is not None:
         raise last_error
     return []
